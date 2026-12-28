@@ -241,6 +241,9 @@ def join_room_api(code):
         db.session.add(RoomPlayer(room_id=room.id, user_id=user.id,
                                   display_name=unique_name(room, user.profile.display_name)))
         db.session.commit()
+    if not RoomPlayer.query.filter_by(room_id=room.id, user_id=room.host_user_id).first():
+        room.host_user_id = user.id
+        db.session.commit()
     players = [p.display_name for p in RoomPlayer.query.filter_by(room_id=room.id).all()]
     return jsonify(room_code=room.room_code, players=players, max_players=room.max_players, is_host=(room.host_user_id == user.id))
 
@@ -273,33 +276,68 @@ def socket_room_join(data):
         db.session.add(RoomPlayer(room_id=room.id, user_id=user.id,
                                   display_name=unique_name(room, user.profile.display_name)))
         db.session.commit()
+    if not RoomPlayer.query.filter_by(room_id=room.id, user_id=room.host_user_id).first():
+        room.host_user_id = user.id
+        db.session.commit()
     connections[request.sid] = (code, user.id)
     join_room(code)
     emit("room:players", {"room_code": code, "players": room_names(room)}, to=code)
 
-def remove_connection(sid):
-    # Room membership is persistent. A short Wi-Fi drop or browser refresh must
-    # not remove a player from an in-progress game or change its scoring rules.
-    entry = connections.pop(sid, None)
-    if not entry:
+# seconds a dropped player has to come back (page refresh, weak Wi-Fi)
+LEAVE_GRACE = int(os.getenv("LEAVE_GRACE", 30))
+
+def remove_player(code, user_id):
+    """Take a player out of a room, pass on the host role and end a running game."""
+    room = Room.query.filter_by(room_code=code).first()
+    if not room:
         return
-    code, user_id = entry
+    player = RoomPlayer.query.filter_by(room_id=room.id, user_id=user_id).first()
+    if not player:
+        return
+    name = player.display_name
+    db.session.delete(player)
+    db.session.flush()
+    remaining = RoomPlayer.query.filter_by(room_id=room.id).order_by(RoomPlayer.id).all()
+    if remaining and room.host_user_id == user_id:
+        room.host_user_id = remaining[0].user_id
+    game = LiveGame.query.filter_by(room_id=room.id).first()
+    ended = bool(game and game.status == "running")
+    if ended:
+        game.status = "finished"
+    if ended or not remaining:
+        room.status = "waiting"
+    db.session.commit()
+    for sid, entry in list(connections.items()):
+        if entry == (code, user_id):
+            connections.pop(sid, None)
+            socketio.server.leave_room(sid, code, namespace="/")
+    socketio.emit("room:players", {"room_code": code, "players": room_names(room)}, to=code)
+    if ended:
+        socketio.emit("game:ended", {"message": f"{name} left, so the game ended."}, to=code)
+
+@app.post("/api/rooms/<code>/leave")
+def leave_room_api(code):
+    user = get_user(body().get("guest_key"), create=False)
+    if user:
+        remove_player(code.upper(), user.id)
+    return jsonify(left=True)
+
+def remove_if_still_gone(entry):
+    socketio.sleep(LEAVE_GRACE)
     if entry not in connections.values():
-        socketio.emit("room:presence", {"room_code": code, "user_id": user_id, "online": False}, to=code)
+        with app.app_context():
+            remove_player(*entry)
+
+def remove_connection(sid):
+    entry = connections.pop(sid, None)
+    if entry and entry not in connections.values():  # not open in another tab
+        socketio.start_background_task(remove_if_still_gone, entry)
 
 @socketio.on("room:leave")
 def socket_room_leave(data=None):
     entry = connections.get(request.sid)
     if entry:
-        code, user_id = entry
-        leave_room(code)
-        connections.pop(request.sid, None)
-        if entry not in connections.values():
-            room = Room.query.filter_by(room_code=code).first()
-            if room:
-                RoomPlayer.query.filter_by(room_id=room.id, user_id=user_id).delete()
-                db.session.commit()
-                socketio.emit("room:players", {"room_code": code, "players": room_names(room)}, to=code)
+        remove_player(*entry)
 
 @socketio.on("disconnect")
 def socket_disconnect(reason=None):
@@ -566,3 +604,4 @@ with app.app_context():
 
 if __name__ == "__main__":
     socketio.run(app, host="0.0.0.0", port=int(os.getenv("PORT", 5000)), debug=False, allow_unsafe_werkzeug=True)
+
